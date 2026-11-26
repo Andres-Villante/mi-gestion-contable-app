@@ -1,0 +1,46 @@
+# Node
+node_modules/
+npm-debug.log
+yarn-error.log
+
+# Build output
+dist/
+build/
+
+# Env files
+.env
+.env.local
+.env.*.local
+
+# System files
+.DS_Store
+Thumbs.db
+
+# IDE / Editor folders
+.vscode/
+.idea/
+
+# Capacitor / Mobile build
+android/
+ios/
+
+# Firebase
+firebase-debug.log
+.firebase/
+.firebaserc
+
+# Firebase Functions
+functions/node_modules/
+functions/.env
+functions/.env.local
+functions/.runtimeconfig.json
+
+# Log files
+*.log
+
+# PDFs generados de material de marketing: el .html es la fuente editable,
+# el PDF se regenera cuando hace falta (imprimir / guardar como PDF desde el
+# navegador). No se versiona: son binarios pesados que git no sabe diffear
+# y que infla el historial (un PDF de este tipo llegó a mostrar 38.000
+# líneas de "cambios" en un commit).
+marketing/*.pdf

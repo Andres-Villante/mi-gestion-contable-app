@@ -1,0 +1,156 @@
+rules_version = '2';
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+    
+    function isAuthenticated() {
+      return request.auth != null;
+    }
+    
+    function isOwner(userId) {
+      return isAuthenticated() && request.auth.uid == userId;
+    }
+    
+    function isAdmin() {
+      return isAuthenticated() &&
+             exists(/databases/$(database)/documents/admins/$(request.auth.uid));
+    }
+
+    // Dueño real del negocio al que pertenece esta subcolección — evita que
+    // cualquier usuario autenticado (de cualquier otro negocio) pueda leer o
+    // escribir datos de un negocio que no es el suyo.
+    function isBusinessOwner(businessId) {
+      return isAuthenticated() &&
+             get(/databases/$(database)/documents/businesses/$(businessId)).data.owner == request.auth.uid;
+    }
+
+    // Medición de la etapa de validación (src/utils/medicion.js): el dueño puede
+    // agregar hitos nuevos (primerInsumo, etc.) pero nunca cambiar ni borrar una
+    // fecha ya guardada, y la lista de días activos solo puede crecer.
+    function medicionSinPisar() {
+      return !request.resource.data.diff(resource.data).affectedKeys()
+               .hasAny(['hitos', 'diasActivos']) ||
+             medicionSoloAgrega();
+    }
+
+    function medicionSoloAgrega() {
+      let hitosAntes = resource.data.get('hitos', {});
+      let hitosDespues = request.resource.data.get('hitos', {});
+      let cambios = hitosDespues.diff(hitosAntes);
+      return cambios.removedKeys().size() == 0 &&
+             cambios.changedKeys().size() == 0 &&
+             cambios.addedKeys().hasOnly(['primerInsumo', 'primerProducto',
+               'primeraCotizacion', 'primeraVenta', 'primerCostoFijo']) &&
+             request.resource.data.get('diasActivos', [])
+               .hasAll(resource.data.get('diasActivos', []));
+    }
+
+    // ========== COLECCIÓN: admins ==========
+    match /admins/{adminId} {
+      allow read: if isOwner(adminId);
+      allow write: if false;
+    }
+    
+    // ========== COLECCIÓN: users ==========
+    match /users/{userId} {
+      allow read: if isOwner(userId) || isAdmin();
+      allow create: if isOwner(userId) || isAdmin();
+      allow update: if isOwner(userId) || isAdmin();
+      allow delete: if isAdmin();
+    }
+
+    // ========== COLECCIÓN: user_businesses ==========
+    match /user_businesses/{relationId} {
+      // Cada usuario solo lee sus propias relaciones (BusinessContext las busca
+      // filtrando por userId); el admin las lee todas para el panel.
+      allow read: if isAdmin() ||
+                    (isAuthenticated() && resource.data.userId == request.auth.uid);
+      allow create: if isAuthenticated() && 
+                      request.resource.data.userId == request.auth.uid;
+      allow update: if isAdmin();
+      allow delete: if isAdmin();
+    }
+
+    // ========== COLECCIÓN: businesses ==========
+    match /businesses/{businessId} {
+      // Solo el dueño (o el admin) puede leer el documento de su negocio.
+      allow read: if isAdmin() ||
+                    (isAuthenticated() && resource.data.owner == request.auth.uid);
+      allow create: if isAuthenticated() &&
+                      request.resource.data.owner == request.auth.uid;
+      allow delete: if isAdmin();
+      // El chequeo de resource.data.owner evita que el dueño de OTRO negocio
+      // pueda editar este documento con tal de no tocar subscription/status/owner
+      // (antes solo se validaba estar logueado, sin validar de quién era el doc).
+      allow update: if isAdmin() ||
+                      (isAuthenticated() &&
+                       resource.data.owner == request.auth.uid &&
+                       !request.resource.data.diff(resource.data).affectedKeys()
+                         .hasAny(['subscription', 'status', 'owner']) &&
+                       medicionSinPisar());
+      
+      // ========== SUBCOLECCIONES ==========
+      // Todas requieren ser dueño de ESTE negocio (o admin) — antes solo pedían
+      // estar logueado en la plataforma, lo que dejaba leer/escribir datos de
+      // cualquier otro negocio (insumos, ventas, costos, etc).
+      match /insumos/{insumoId} {
+        allow read, write: if isBusinessOwner(businessId) || isAdmin();
+      }
+
+      match /productos/{productoId} {
+        allow read, write: if isBusinessOwner(businessId) || isAdmin();
+      }
+
+      match /ventas/{ventaId} {
+        allow read, write: if isBusinessOwner(businessId) || isAdmin();
+      }
+
+      match /cotizaciones/{cotizacionId} {
+        allow read, write: if isBusinessOwner(businessId) || isAdmin();
+      }
+
+      match /{subcollection}/{documentId} {
+        allow read, write: if isBusinessOwner(businessId) || isAdmin();
+      }
+    }
+
+    // ========== COLECCIÓN: prospectos (sección temporal del admin) ==========
+    // Emprendimientos para contactar (AdminProspectos.jsx). Solo admins.
+    match /prospectos/{docId} {
+      allow read, write: if isAdmin();
+    }
+
+    // ========== COLECCIÓN: codeIssuers ==========
+    // Entidad opcional de agrupación de códigos de invitación (academia, feria, etc.)
+    match /codeIssuers/{issuerId} {
+      allow read, write: if isAdmin();
+    }
+
+    // ========== COLECCIÓN: inviteCodes ==========
+    match /inviteCodes/{codeId} {
+      // Necesita ser legible por un visitante sin cuenta para validar un código
+      // antes de registrarse. Se limita "list" a consultas de a un documento
+      // (coincide con cómo InviteCodeModal busca por 'code' exacto) para que
+      // nadie pueda listar/enumerar todos los códigos disponibles de una vez,
+      // salvo el admin, que necesita listar todos para el panel de códigos.
+      allow get: if true;
+      allow list: if isAdmin() || request.query.limit <= 1;
+      allow create, delete: if isAdmin();
+      // Un usuario autenticado puede reservar el código (available -> used),
+      // completar usedBy/businessId propios, o revertirlo si el registro
+      // falla después de reservarlo — pero nunca tocar su identidad (code,
+      // issuerId, issuerName, createdAt) ni asignárselo a otro uid.
+      allow update: if isAdmin() ||
+                      (isAuthenticated() &&
+                       !request.resource.data.diff(resource.data).affectedKeys()
+                         .hasAny(['code', 'issuerId', 'issuerName', 'createdAt']) &&
+                       (request.resource.data.usedBy == null ||
+                        request.resource.data.usedBy == request.auth.uid));
+    }
+
+    // ========== REGLA POR DEFECTO ==========
+    match /{document=**} {
+      allow read, write: if false;
+    }
+  }
+}
